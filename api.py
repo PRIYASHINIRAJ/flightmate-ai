@@ -1758,11 +1758,15 @@ def format_price(flight):
 
 def is_itinerary_request(message):
     """'Plan me an itinerary for 6d5n in Mumbai', 'plan a trip to Bali',
-    'holiday in Tokyo', 'plan another trip'."""
+    'holiday in Tokyo', 'plan another trip', 'plan a complete 5 days
+    iterenary'. Common misspellings (itenary, iternary, iterenary...)
+    all match 'it' + a few letters + 'ry'/'ries'."""
     return bool(
         re.search(
-            r"\b(itinerar\w*|itenar\w*|itinery|holiday|vacation|getaway)\b"
-            r"|\bplan\w*\b.*\b(trip|travel|holiday|vacation|getaway)\b"
+            r"\b(it[a-z]{2,6}r(?:y|ies)|holiday|vacation|getaway)\b"
+            r"|\bplan\w*\b.*\b(trip|travel|holiday|vacation|getaway|tour|schedule)\b"
+            r"|\bplan\w*\b.*\b\d+\s*-?\s*(?:days?|nights?)\b"
+            r"|\b\d+\s*-?\s*days?\s+(?:trip|plan|tour|itinerary)\b"
             r"|\btrip\s+(?:to|from|in)\b"
             r"|\b\d+\s*d\s*\d+\s*n\b",
             message,
@@ -2051,6 +2055,17 @@ async def handle_trip(message, new=False):
 
     trip = memory["trip"]
     update_trip(trip, message)
+
+    # "Plan a 5-day itinerary" right after a flight search: reuse that
+    # search's cities and date for anything the message didn't say.
+    last = memory["flight"]
+
+    if new and memory["topic"] == "flight" and last:
+        trip.setdefault("destination", last["destination"])
+        trip.setdefault("origin", last["origin"])
+
+        if not trip.get("start") and last["date"] >= date.today():
+            trip["start"] = last["date"]
 
     # Never guess a place: ask again if it can't be found on the map.
     unclear = await verify_trip_places(trip)
