@@ -7,6 +7,7 @@ import re
 import shutil
 import sys
 import traceback
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -1885,16 +1886,21 @@ def update_trip(trip, message):
     """Fill trip details from a message. A short answer to the question
     just asked counts too (e.g. 'Mumbai' after 'Where to?')."""
     asked = trip.get("asked")
-    is_short_name = bool(re.fullmatch(r"[a-zA-Z][a-zA-Z .'-]{1,40}", message.strip()))
+    # 'Chennai', 'Chennai, India', "it's chennai, india".
+    answer = re.sub(r"^(?:it'?s|its|it is|to|in)\s+", "", message.strip(), flags=re.IGNORECASE)
+    is_short_name = bool(re.fullmatch(r"[a-zA-Z][a-zA-Z .,'-]{1,40}", answer))
 
     destination = extract_place(message, DESTINATION_WORDS)
     origin = extract_place(message, "from|leaving|departing")
 
+    # Keep the town: 'Chennai, India' -> 'Chennai'.
+    answer_town = answer.split(",")[0]
+
     if not destination and asked == "destination" and is_short_name:
-        destination = get_flight_city(message)
+        destination = get_flight_city(answer_town)
 
     if not origin and asked == "origin" and is_short_name:
-        origin = get_flight_city(message.lower().removeprefix("from "))
+        origin = get_flight_city(answer_town.lower().removeprefix("from "))
 
     if destination and destination != origin:
         trip["destination"] = destination
@@ -2317,6 +2323,11 @@ async def locate_place(name, areas_only=False):
         "accept-language": "en",
     })
 
+    # None means OpenStreetMap failed (it sometimes blocks cloud servers),
+    # not that the place doesn't exist: ask Open-Meteo instead.
+    if results is None:
+        return await open_meteo_place(name)
+
     if areas_only:
         results = [
             item for item in results or []
@@ -2352,6 +2363,64 @@ async def locate_place(name, areas_only=False):
         "country": country,
         "label": ", ".join(dict.fromkeys(
             part for part in (name, region, country) if part
+        )),
+    }
+
+
+OPEN_METEO_GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search"
+# GeoNames feature codes for towns/cities (PPL*), regions (ADM*), islands
+# (ISL*) and countries (PCL*); parks, airports, hotels etc. don't count.
+AREA_CODES = ("PPL", "ADM", "ISL", "PCL", "RGN", "ARCH", "PEN")
+
+
+def plain_name(text):
+    """'Bāli' -> 'bali', for comparing place names."""
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower().strip()
+
+
+async def open_meteo_place(name):
+    """Backup for locate_place: Open-Meteo's GeoNames search (free, no
+    key). 'Chennai, India' searches 'Chennai' and keeps results in India.
+    Only exact name matches that are towns, regions or islands count; the
+    most populous wins ('Bali' the island, not Bāli in West Bengal)."""
+    town, _, country_hint = name.partition(",")
+    town, country_hint = town.strip(), plain_name(country_hint)
+
+    if not town:
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as http:
+            response = await http.get(
+                OPEN_METEO_GEOCODE_URL,
+                params={"name": town, "count": 10, "language": "en"},
+            )
+            response.raise_for_status()
+            results = response.json().get("results") or []
+    except (httpx.HTTPError, ValueError) as error:
+        print(f"Open-Meteo geocoding error for {name!r}: {error!r}", file=sys.stderr)
+        return None
+
+    matches = [
+        item for item in results
+        if plain_name(item.get("name", "")) == plain_name(town)
+        and str(item.get("feature_code", "")).startswith(AREA_CODES)
+        and (not country_hint or plain_name(item.get("country", "")) == country_hint)
+    ]
+
+    if not matches:
+        return None
+
+    best = max(matches, key=lambda item: item.get("population") or 0)
+    country = best.get("country")
+
+    return {
+        "name": best["name"],
+        "lat": float(best["latitude"]),
+        "lng": float(best["longitude"]),
+        "country": country,
+        "label": ", ".join(dict.fromkeys(
+            part for part in (best["name"], best.get("admin1"), country) if part
         )),
     }
 
