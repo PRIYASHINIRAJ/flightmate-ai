@@ -1,15 +1,14 @@
 import { useState } from "react";
 import { activityType } from "./activityTypes";
 
-// Wikipedia photo of a place, or its activity icon if there's none.
+// Real photo of a place, or the illustration for its type if there's none.
 export function PlaceImage({ place, className }) {
   const [failed, setFailed] = useState(false);
-  const TypeIcon = activityType(place.type).icon;
 
   if (!place.image || failed) {
     return (
-      <span className={`${className} place-icon type-${place.type}`}>
-        <TypeIcon size={20} />
+      <span className={className} title="Illustration">
+        <img src={activityType(place.type).art} alt="" />
       </span>
     );
   }
@@ -20,7 +19,7 @@ export function PlaceImage({ place, className }) {
       href={place.wiki_url}
       target="_blank"
       rel="noreferrer"
-      title={`${place.title} on Wikipedia`}
+      title={place.photo_credit ? `Photo: ${place.photo_credit}` : `${place.title} on Wikipedia`}
       onClick={(event) => event.stopPropagation()}
     >
       <img

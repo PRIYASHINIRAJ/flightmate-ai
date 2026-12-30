@@ -1,6 +1,8 @@
 
 import asyncio
 import contextvars
+import difflib
+import html
 import json
 import os
 import re
@@ -351,6 +353,25 @@ NAME_LINK_WORDS = {"of", "de", "la", "the", "&", "and", "bin", "binti", "at", "a
 # Place photos: lead images of Wikipedia articles (free, no key).
 WIKIPEDIA_HEADERS = NOMINATIM_HEADERS
 WIKIPEDIA_CACHE = {}
+
+# Places without a Wikipedia photo are looked up on Wikimedia Commons.
+COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
+COMMONS_CACHE = {}
+COMMONS_TIMEOUT_SECONDS = 10
+# Too common in photo titles to show that a photo is of this very place.
+COMMON_PLACE_WORDS = {
+    "the", "of", "and", "at", "in", "temple", "garden", "gardens", "park",
+    "museum", "beach", "market", "restaurant", "cafe", "hotel", "mall",
+    "centre", "center", "church", "mosque", "lake", "waterfall", "falls",
+    "island", "hill", "view", "point", "viewpoint", "national", "city",
+}
+# Titles with these show something near the place ('Old House at Temple
+# Street', 'Sunset from X'), unless the place's own name has the word.
+OTHER_SUBJECT_WORDS = {
+    "street", "road", "salai", "lane", "house", "near", "from", "map", "plan",
+    "sign", "signboard", "bus", "station", "man", "woman", "people", "during",
+    "shop", "hotel", "restaurant", "stamp", "logo", "poster", "painting",
+}
 
 ACTIVITY_TYPES = {
     "sight", "food", "culture", "shopping", "nature",
@@ -2635,6 +2656,156 @@ async def get_wikipedia_images(titles, near=None):
     return images
 
 
+def photo_match(file_title, name):
+    """How well a Commons file title names this place: about 1 when it has
+    every word and little else, less for another spelling ('Seema Malaka'
+    is 'Sima Malakaya') or extra words, 0 when it's about something else.
+    A description that merely mentions the place isn't enough."""
+    stem = file_title.removeprefix("File:").rsplit(".", 1)[0].replace("_", " ")
+    title_words = re.findall(r"[^\W\d]+", plain_name(stem))
+    all_words = [word for word in re.findall(r"\w+", plain_name(name)) if len(word) > 1]
+    words = [word for word in all_words if word not in COMMON_PLACE_WORDS] or all_words
+
+    if not words or not title_words:
+        return 0
+
+    if (OTHER_SUBJECT_WORDS & set(title_words)) - set(all_words):
+        return 0
+
+    score = min(
+        max(difflib.SequenceMatcher(None, word, other).ratio() for other in title_words)
+        for word in words
+    )
+    extra = max(0, len(title_words) - len(all_words))
+    return score - 0.01 * min(extra, 10) if score >= 0.65 else 0
+
+
+async def search_commons(http, search):
+    """Photos on Wikimedia Commons matching a search, or None if it's down."""
+    url = str(httpx.URL(COMMONS_API_URL, params={
+        "action": "query",
+        "format": "json",
+        "generator": "search",
+        "gsrnamespace": 6,
+        "gsrlimit": 10,
+        "gsrsearch": f"{search} filetype:bitmap",
+        "prop": "imageinfo",
+        "iiprop": "url|extmetadata",
+        "iiurlwidth": 500,
+        "iiextmetadatafilter": "Artist|LicenseShortName",
+    }))
+
+    for _ in range(2):
+        data = await wikimedia_get(http, url)
+
+        # "Search is too busy" comes as a 200 with an error inside.
+        if data is not None and "error" not in data:
+            pages = ((data.get("query") or {}).get("pages") or {}).values()
+            return sorted(pages, key=lambda page: page.get("index", 0))
+
+        await asyncio.sleep(1)
+
+    return None
+
+
+async def commons_photo(http, name, destination, lat, lng):
+    """{"image", "url", "credit"} of a real photo of the place, or None.
+    Looks for photos taken within 2 km first, then for ones that mention
+    both the place and the destination."""
+    key = (name, destination)
+
+    if key in COMMONS_CACHE:
+        return COMMONS_CACHE[key]
+
+    phrase = '"' + name.replace('"', " ") + '"'
+    searches = [f'{phrase} "{destination}"']
+
+    if lat is not None:
+        searches.insert(0, f"{phrase} nearcoord:2km,{lat},{lng}")
+
+    best, best_score, failed = None, 0, False
+
+    for search in searches:
+        pages = await search_commons(http, search)
+        failed = failed or pages is None
+
+        for page in pages or []:
+            info = (page.get("imageinfo") or [{}])[0]
+            score = photo_match(page["title"], name) if info.get("thumburl") else 0
+
+            if score > best_score:
+                best, best_score = info, score
+
+        # An exact name, not just a similar one.
+        if best_score >= 0.9:
+            break
+
+    if not best:
+        # Failures aren't cached, so a busy moment doesn't lose the photo.
+        if not failed:
+            COMMONS_CACHE[key] = None
+
+        return None
+
+    details = best.get("extmetadata") or {}
+    artist = html.unescape(re.sub(
+        r"<[^>]+>", "", str((details.get("Artist") or {}).get("value") or "")
+    ))
+    licence = (details.get("LicenseShortName") or {}).get("value")
+    COMMONS_CACHE[key] = {
+        "image": best["thumburl"],
+        "url": best.get("descriptionurl"),
+        "credit": " · ".join(
+            part
+            for part in (" ".join(artist.split())[:80], licence, "Wikimedia Commons")
+            if part
+        ),
+    }
+    return COMMONS_CACHE[key]
+
+
+async def add_commons_photos(places, destination):
+    """Fill in photos for named places that have none yet. Photos are a
+    bonus, so a slow Commons never holds up the trip for long."""
+    missing = [
+        place for place in places
+        if place.get("photo_name") and not place.get("image")
+        # Restaurants are hardly ever on Commons; don't spend the time.
+        and place["type"] != "food"
+    ]
+
+    if not missing:
+        return
+
+    # Commons refuses searches when we send many at once.
+    limit = asyncio.Semaphore(2)
+
+    async def fill(http, place):
+        async with limit:
+            photo = await commons_photo(
+                http, place["photo_name"], destination, place["lat"], place["lng"]
+            )
+
+        if photo:
+            place["image"] = photo["image"]
+            place["wiki_url"] = photo["url"]
+            place["photo_credit"] = photo["credit"]
+
+    async with httpx.AsyncClient(
+        timeout=10, headers=WIKIPEDIA_HEADERS, follow_redirects=True
+    ) as http:
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(fill(http, place) for place in missing)),
+                COMMONS_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            print("Commons photo search timed out", file=sys.stderr)
+
+    found = sum(bool(place.get("image")) for place in missing)
+    print(f"Commons photos: {found} of {len(missing)} places", file=sys.stderr)
+
+
 def get_highlight_name(plan_day):
     """The day's map pin: Gemini's highlight, or the first sight."""
     name = str((plan_day.get("highlight") or {}).get("name") or "")
@@ -3274,6 +3445,7 @@ async def build_itinerary(trip):
                 activity["title"] = f"{verb} {place['name']}"
 
             activity.update(
+                photo_name=place["name"],
                 wikipedia=place["wikipedia"],
                 lat=place["lat"],
                 lng=place["lng"],
@@ -3292,7 +3464,9 @@ async def build_itinerary(trip):
                     return None
 
                 known.add(names[0].lower())
-                activity.update(lat=point[0], lng=point[1], verified=True)
+                activity.update(
+                    photo_name=names[0], lat=point[0], lng=point[1], verified=True
+                )
 
         activity["description"] = drop_unknown_sentences(
             str(item.get("description") or ""), known
@@ -3413,6 +3587,7 @@ async def build_itinerary(trip):
                 "title": place["name"],
                 "description": drop_unknown_sentences(str(item.get("description") or ""), known),
                 "type": place["type"],
+                "photo_name": place["name"],
                 "wikipedia": place["wikipedia"],
                 "lat": place["lat"],
                 "lng": place["lng"],
@@ -3422,7 +3597,7 @@ async def build_itinerary(trip):
     all_places = [place for day in itinerary_days for place in day["activities"]] + extras[:5]
     extras = extras[:5]
 
-    # Photos only from each place's own Wikipedia link in OpenStreetMap.
+    # First each place's own Wikipedia link in OpenStreetMap, then Commons.
     images = await get_wikipedia_images(
         [destination] + [place["wikipedia"] for place in all_places],
         near=destination_place,
@@ -3433,6 +3608,11 @@ async def build_itinerary(trip):
         usable = found.get("image") and not found.get("far")
         place["image"] = found.get("image") if usable else None
         place["wiki_url"] = found.get("url") if usable else None
+
+    await add_commons_photos(all_places, destination)
+
+    for place in all_places:
+        place.pop("photo_name", None)
 
     map_center = center
 
@@ -3909,6 +4089,13 @@ async def trip_place(request: PlaceRequest):
         images,
         (center["lat"], center["lng"]) if center else None,
     )
+
+    # Only for places that really exist near the destination.
+    if place["verified"]:
+        place["photo_name"] = name
+        await add_commons_photos([place], itinerary["destination"])
+        del place["photo_name"]
+
     return {"place": place}
 
 

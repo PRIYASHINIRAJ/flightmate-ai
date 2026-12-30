@@ -68,7 +68,11 @@ function WeatherInline({ weather }) {
 
 // One row per day on the overview.
 function DayRow({ day, onOpen }) {
-  const cover = day.activities.find((activity) => activity.image) || day.activities[0];
+  // A photo if there is one, else something more telling than the drive there.
+  const cover =
+    day.activities.find((activity) => activity.image) ||
+    day.activities.find((activity) => activity.type !== "transport") ||
+    day.activities[0];
   const places = day.activities.map((activity) => activity.title).slice(0, 3);
 
   return (
